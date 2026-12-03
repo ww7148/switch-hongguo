@@ -756,40 +756,37 @@ Bytes medusaV5DeviceEmulator(const std::string& deviceId, int64_t launchMillis) 
 
 Bytes medusaV5Env(uint32_t ts, const std::string& deviceId, const MedusaDeviceEnv* device,
                   const MedusaEnvParams& env, uint32_t messageRandom) {
+  Bytes out;
   if (device != nullptr) {
     int64_t uptime = static_cast<int64_t>(ts) - env.launchMillis / 1000;
     if (uptime < 1) uptime = 1;
     const std::string version =
         device->appVersion.empty() ? std::string(kNotSet) : device->appVersion;
-    return concat(
-        pb::fieldSint(1, uptime),
-        concat(pb::fieldString(6, "v04.10.03.04-bugfix"),
-               concat(pb::fieldSint(7, env.pid),
-                      concat(pb::fieldString(8, env.channel),
-                             concat(pb::fieldBytes(
-                                        12,
-                                        medusaV5DeviceBlock(deviceId, *device,
-                                                            static_cast<int64_t>(ts) * 1000 +
-                                                                messageRandom % 1000,
-                                                            env.launchMillis)),
-                                    concat(protoEmpty(13),
-                                           concat(pb::fieldString(14, version),
-                                                  concat(pb::fieldSint(15, env.ppid),
-                                                         concat(pb::fieldSint(18, static_cast<int64_t>(ts) + env.clock18),
-                                                                concat(pb::fieldSint(19, static_cast<int64_t>(ts) + env.clock19),
-                                                                       pb::fieldSint(20, static_cast<int64_t>(ts) + env.clock20))))))))));
+    out = concat(pb::fieldSint(1, uptime), pb::fieldString(6, "v04.10.03.04-bugfix"));
+    out = concat(out, pb::fieldSint(7, env.pid));
+    out = concat(out, pb::fieldString(8, env.channel));
+    out = concat(out,
+                 pb::fieldBytes(12,
+                                medusaV5DeviceBlock(deviceId, *device,
+                                                    static_cast<int64_t>(ts) * 1000 +
+                                                        messageRandom % 1000,
+                                                    env.launchMillis)));
+    out = concat(out, protoEmpty(13));
+    out = concat(out, pb::fieldString(14, version));
+    out = concat(out, pb::fieldSint(15, env.ppid));
+  } else {
+    out = pb::fieldString(6, "v04.10.03.04-bugfix");
+    out = concat(out, pb::fieldSint(7, env.pid));
+    out = concat(out, pb::fieldString(8, env.channel));
+    out = concat(out, pb::fieldBytes(12, medusaV5DeviceEmulator(deviceId, env.launchMillis)));
+    out = concat(out, protoEmpty(13));
+    out = concat(out, pb::fieldString(14, kNotSet));
+    out = concat(out, pb::fieldSint(15, env.ppid));
   }
-  return concat(
-      pb::fieldString(6, "v04.10.03.04-bugfix"),
-      concat(pb::fieldSint(7, env.pid),
-             concat(pb::fieldString(8, env.channel),
-                    concat(pb::fieldBytes(12, medusaV5DeviceEmulator(deviceId, env.launchMillis)),
-                           concat(protoEmpty(13),
-                                  concat(pb::fieldString(14, kNotSet),
-                                         concat(pb::fieldSint(15, env.ppid),
-                                                concat(pb::fieldSint(18, static_cast<int64_t>(ts) + env.clock18),
-                                                       concat(pb::fieldSint(19, static_cast<int64_t>(ts) + env.clock19),
-                                                              pb::fieldSint(20, static_cast<int64_t>(ts) + env.clock20)))))))));
+  out = concat(out, pb::fieldSint(18, static_cast<int64_t>(ts) + env.clock18));
+  out = concat(out, pb::fieldSint(19, static_cast<int64_t>(ts) + env.clock19));
+  out = concat(out, pb::fieldSint(20, static_cast<int64_t>(ts) + env.clock20));
+  return out;
 }
 
 Bytes medusaV5Message(const Bytes& querySm3, const Bytes& digest, uint32_t ts,
