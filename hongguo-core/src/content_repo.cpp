@@ -8,13 +8,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <regex>
 #include <set>
 
 #include "hongguo/media_crypto.hpp"
+#include "hongguo/signer_v5.hpp"
 #include "hongguo/vendor.hpp"
+#include "hongguo/vendor_v5.hpp"
 
 namespace hongguo {
 namespace {
@@ -243,6 +247,61 @@ QueryValues deviceValues() {
     out.emplace_back(std::string(vendor::kDevice[i].key),
                      std::string(vendor::kDevice[i].value));
   }
+  return out;
+}
+
+// gzip 尾部的 CRC32（与 guest_device.cpp 各持一份小实现，避免为一个函数开接口）
+uint32_t crc32Of(const Bytes& data) {
+  uint32_t crc = 0xffffffffu;
+  for (uint8_t byte : data) {
+    crc ^= byte;
+    for (int k = 0; k < 8; ++k) {
+      crc = (crc >> 1) ^ (0xedb88320u & (~((crc & 1) - 1)));
+    }
+  }
+  return ~crc;
+}
+
+// V5 播放头的辅助值：毫秒时间戳（与 Signer 的 clock 同源）与 31 位随机数。
+int64_t signerClockMillis() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+int64_t readingRandom() {
+  static std::mt19937 rng{std::random_device{}()};
+  return static_cast<int64_t>(rng() & 0x7fffffffu);
+}
+
+// 播放请求体用的 gzip（stored 模式）。不依赖 zlib：体很小，stored 块就是合法
+// gzip 流，服务端原样解压。签名与发送必须是同一份字节。
+Bytes gzipStored(const Bytes& data) {
+  Bytes out;
+  const uint8_t header[10] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff};
+  out.insert(out.end(), header, header + 10);
+  size_t off = 0;
+  if (data.empty()) {
+    const uint8_t block[5] = {0x01, 0x00, 0x00, 0x00, 0xff};
+    out.insert(out.end(), block, block + 5);
+  } else {
+    while (off < data.size()) {
+      const size_t chunk = std::min<size_t>(65535, data.size() - off);
+      const bool final = (off + chunk >= data.size());
+      out.push_back(final ? 0x01 : 0x00);
+      out.push_back(static_cast<uint8_t>(chunk & 0xff));
+      out.push_back(static_cast<uint8_t>((chunk >> 8) & 0xff));
+      out.push_back(static_cast<uint8_t>(~chunk & 0xff));
+      out.push_back(static_cast<uint8_t>((~chunk >> 8) & 0xff));
+      out.insert(out.end(), data.begin() + off, data.begin() + off + chunk);
+      off += chunk;
+    }
+  }
+  const auto push32 = [&out](uint32_t value) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xff));
+  };
+  push32(crc32Of(data));
+  push32(static_cast<uint32_t>(data.size()));
   return out;
 }
 
@@ -732,9 +791,8 @@ CatalogPage ContentRepo::appSearch(const std::string& keyword, int page, Content
 
 // ---------------------------------------------------------------- 详情
 
-Detail ContentRepo::detail(const std::string& seriesId) {
-  if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
-
+// 网页通道：卡片元数据齐全，但分集列表被服务端按 UA 锁死（3~5 集）。
+Detail ContentRepo::webDetail(const std::string& seriesId) {
   const std::string url =
       std::string(vendor::kSiteBase) + "/detail?series_id=" + seriesId;
   const Json loader = Json::parse(extractRouterJson(text(url, nullptr)))["loaderData"];
@@ -765,13 +823,98 @@ Detail ContentRepo::detail(const std::string& seriesId) {
   return out;
 }
 
+// video_detail/v1（老签名 + 73932 版本 + 匿名设备）：全量分集。
+// 请求形态与 probe-detail.mjs（已真机验证）逐字段一致。
+std::vector<std::string> ContentRepo::appEpisodeIds(const std::string& seriesId) {
+  const GuestProfile& profile = guest();
+
+  OrderedValues values;
+  for (const auto& item : deviceValues()) values.set(item.first, item.second);
+  values.set("iid", profile.installId);
+  values.set("device_id", profile.deviceId);
+  values.set("cdid", profile.cdid);
+  for (const char* key : {"version_code", "manifest_version_code",
+                          "update_version_code", "pv_player"}) {
+    values.set(key, std::string(vendor_v5::kVersionCode));
+  }
+  values.set("version_name", std::string(vendor_v5::kVersionName));
+
+  const std::string payload =
+      "{\"series_id\":\"" + seriesId + "\",\"biz_param\":{"
+      "\"caller_scene\":\"single_col\",\"detail_page_version\":0,"
+      "\"from_video_id\":\"\",\"need_all_video_definition\":false,"
+      "\"need_mp4_align\":false,\"source\":4,\"video_id_type\":1}}";
+  const Bytes body(payload.begin(), payload.end());
+
+  Signer::Request request =
+      signer_.sign(std::string(vendor_v5::kApiHost) + std::string(vendor_v5::kPathSeries),
+                   values.items(), body);
+  // UA 与请求里的版本号对齐（probe-detail 用 73932 的 App UA）
+  for (auto& head : request.headers) {
+    if (head.first == "User-Agent") head.second = std::string(vendor_v5::kAppUserAgent);
+  }
+
+  const HttpResponse response = http_.post(request.url, request.headers, *request.body);
+  if (response.status != 200) {
+    throw std::runtime_error("video_detail 不可用（HTTP " + std::to_string(response.status) + "）");
+  }
+  const Json root = Json::parse(std::string(response.body.begin(), response.body.end()));
+  if (jint(root, "code", -1) != 0) {
+    throw std::runtime_error("video_detail 返回错误 code=" + std::to_string(jint(root, "code", -1)));
+  }
+  const Json* data = jobj(root, "data");
+  const Json* videoData = data ? jobj(*data, "video_data") : nullptr;
+  const Json* videoList = videoData ? jarr(*videoData, "video_list") : nullptr;
+  if (!videoList || videoList->empty()) throw std::runtime_error("video_detail 没有分集");
+
+  // 服务端不保证 video_list 有序，按 vid_index 排
+  std::vector<std::pair<int, std::string>> rows;
+  for (const Json& entry : *videoList) {
+    const std::string vid = jstr(entry, "vid");
+    if (!isEpisodeId(vid)) continue;
+    const int index = jint(entry, "vid_index", 0);
+    rows.emplace_back(index, vid);
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+
+  std::vector<std::string> out;
+  out.reserve(rows.size());
+  std::set<std::string> seen;
+  for (auto& row : rows) {
+    if (seen.insert(row.second).second) out.push_back(std::move(row.second));
+  }
+  if (out.empty()) throw std::runtime_error("video_detail 分集数据异常");
+  return out;
+}
+
+Detail ContentRepo::detail(const std::string& seriesId) {
+  if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
+
+  // 网页通道给元数据（标题/封面/简介），App 通道给全量分集。
+  // 两条通道独立失败互不拖累：
+  //   * 网页失败 → 卡片信息空着，分集仍可全量；
+  //   * App 失败（匿名设备频控等）→ 回到网页分集（3~5 集，总比打不开强）。
+  Detail out;
+  out.series.id = seriesId;
+  try {
+    out = webDetail(seriesId);
+  } catch (...) {
+  }
+  try {
+    std::vector<std::string> episodes = appEpisodeIds(seriesId);
+    if (episodes.size() >= out.episodes.size()) out.episodes = std::move(episodes);
+  } catch (...) {
+  }
+  if (out.episodes.empty()) throw std::runtime_error("分集暂不可用");
+  return out;
+}
+
 // ---------------------------------------------------------------- 播放解析
 
-StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& episodeId,
-                               int maxQuality) {
-  if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
-  if (!isEpisodeId(episodeId)) throw std::runtime_error("分集 ID 不合法");
-
+// 网页通道：play-info。集数被封（且只有 480p/720p），仅作 V5 失败时的回退。
+StreamInfo ContentRepo::webStream(const std::string& seriesId, const std::string& episodeId,
+                                  int maxQuality) {
   // ⚠ 2026-10-15 起上游把第三方客户端的播放接口整体封死了。
   //   fqnovel 域名下的 video_model / multi_video_model 对所有请求（含合法签名）
   //   一律返回空 200 或 110001 —— **坏签名与好签名返回完全一致**，
@@ -902,6 +1045,210 @@ StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& e
   out.rawKey = accessKey;
   if (!accessKey.empty()) out.key = media_crypto::deriveAccessKey(accessKey);
   return out;
+}
+
+// V5 播放通道（2026-11 起 App 实际走的协议）：
+//   POST multi_video_model/player/v1，V5 签名（x-helios/x-medusa）+ gzip body。
+// 请求形态与 ohgplay（Go harness，live 6/6 成功）逐字段一致。
+StreamInfo ContentRepo::appStream(const std::string& seriesId, const std::string& episodeId,
+                                  int maxQuality) {
+  (void)seriesId;  // V5 接口只认分集 ID
+  const GuestProfile& profile = guest();
+
+  // 与 Go PlaybackV5Pairs 相同的键序（顺序进签名）。设备档与注册机型一致
+  // （Xiaomi 23127PN0CC）—— medusa 的设备环境就是从这些值算出来的。
+  QueryValues pairs;
+  const auto put = [&pairs](std::string key, std::string value) {
+    pairs.emplace_back(std::move(key), std::move(value));
+  };
+  put("device_platform", "android");
+  put("os", "android");
+  put("ssmix", "a");
+  put("_rticket", "");  // 空槽位：签名器把毫秒票据填进来
+  put("cdid", profile.cdid);
+  put("channel", std::string(vendor_v5::kDeviceChannel));
+  put("aid", std::string(vendor_v5::kAppId));
+  put("app_name", "novelread");
+  put("version_code", std::string(vendor_v5::kPlaybackVersionCode));
+  put("version_name", std::string(vendor_v5::kPlaybackVersionName));
+  put("manifest_version_code", std::string(vendor_v5::kPlaybackVersionCode));
+  put("update_version_code", std::string(vendor_v5::kPlaybackVersionCode));
+  put("resolution", std::string(vendor_v5::kResolution));
+  put("dpi", std::string(vendor_v5::kDpi));
+  put("device_type", std::string(vendor_v5::kDeviceModel));
+  put("device_brand", std::string(vendor_v5::kDeviceBrand));
+  put("language", "zh");
+  put("os_api", std::string(vendor_v5::kOsApi));
+  put("os_version", std::string(vendor_v5::kOsVersion));
+  put("ac", "wifi");
+  put("host_abi", "arm64-v8a");
+  put("dragon_device_type", "phone");
+  put("pv_player", std::string(vendor_v5::kPlaybackVersionCode));
+  put("compliance_status", "0");
+  put("need_personal_recommend", "1");
+  put("player_so_load", "1");
+  put("is_android_pad_screen", "0");
+  put("iid", profile.installId);
+  put("device_id", profile.deviceId);
+
+  // 请求体：键按字母序（Go json.Marshal(map) 的输出形态），gzip 一次。
+  // device_level 必须是 1：3 会让服务端下发 bytevc2（ffmpeg/mpv 解不了）。
+  const std::string payload =
+      "{\"biz_param\":{"
+      "\"detail_page_version\":0,\"device_level\":1,"
+      "\"disable_digg_stat\":false,\"disable_video_relate_book\":false,"
+      "\"need_all_video_definition\":true,\"need_mp4_align\":false,"
+      "\"use_os_player\":false,\"use_server_dns\":false,\"video_platform\":1024},"
+      "\"mixed_video_id_map\":{\"1004\":[\"" + episodeId + "\"]},"
+      "\"dr_scene\":\"player\"}";
+  const Bytes plain(payload.begin(), payload.end());
+  const Bytes body = gzipStored(plain);
+
+  const int64_t nowMillis = signerClockMillis();
+  const std::optional<PlaybackV5Request> signed =
+      playbackV5Sign(pairs, nowMillis, body);
+  if (!signed) throw std::runtime_error("V5 签名生成失败");
+
+  HeaderList headers = signed->headers;
+  const auto add = [&headers](std::string key, std::string value) {
+    headers.emplace_back(std::move(key), std::move(value));
+  };
+  add("User-Agent", std::string(vendor_v5::kPlaybackUserAgent));
+  add("Accept", "application/json; charset=utf-8,application/x-protobuf");
+  add("x-xs-from-web", "0");
+  add("Content-Encoding", "gzip");
+  add("x-ss-dp", std::string(vendor_v5::kAppId));
+  add("lc", "101");
+  add("x-reading-request",
+      std::to_string(nowMillis) + "-" + std::to_string(readingRandom()));
+  add("Cookie", profile.cookie());
+
+  const std::string url = std::string(vendor_v5::kApiHost) +
+                          std::string(vendor_v5::kPathPlaybackV5) + "?" + signed->query;
+  const HttpResponse response = http_.post(url, headers, body);
+  if (response.status != 200) {
+    throw std::runtime_error("V5 播放接口不可用（HTTP " + std::to_string(response.status) + "）");
+  }
+  if (response.body.empty()) {
+    // 匿名设备频控的特征：好签名也回 0 字节。上层可回退网页通道。
+    throw std::runtime_error("V5 播放接口返回空响应（疑似设备频控）");
+  }
+
+  const Json root = Json::parse(std::string(response.body.begin(), response.body.end()));
+  if (jint(root, "code", -1) != 0) {
+    throw std::runtime_error("V5 播放接口返回错误 code=" +
+                             std::to_string(jint(root, "code", -1)) + " " +
+                             jstr(root, "message"));
+  }
+  const Json* data = jobj(root, "data");
+  if (!data) throw std::runtime_error("V5 响应缺 data");
+  // 模型在 data["1004"][episodeID].video_model（字符串内嵌 JSON）或
+  // data[episodeID].video_model，两种布局都收。
+  const Json* group = jobj(*data, "1004");
+  const Json* entry = group ? jobj(*group, episodeId) : nullptr;
+  if (!entry) entry = jobj(*data, episodeId);
+  if (!entry) throw std::runtime_error("V5 响应没有该分集的模型");
+
+  // video_model 可能是字符串（内嵌 JSON）也可能是对象
+  Json model;
+  if (entry->contains("video_model")) {
+    const Json& raw = (*entry)["video_model"];
+    if (raw.is_string()) {
+      model = Json::parse(raw.get<std::string>());
+    } else if (raw.is_object()) {
+      model = raw;
+    } else {
+      throw std::runtime_error("video_model 形态异常");
+    }
+  } else {
+    throw std::runtime_error("video_model 缺失");
+  }
+
+  const std::string seedText = jstr(model, "key_seed");
+  const Json* videoList = jobj(model, "video_list");
+  if (!videoList || videoList->empty()) throw std::runtime_error("video_list 为空");
+
+  struct Candidate {
+    int quality = 0;
+    std::string key;
+    const Json* item = nullptr;
+  };
+  // 与 webStream 的旧实现同一套选择策略：排除 bytevc2（ffmpeg/mpv 解不了），
+  // 清晰度降序、同档按键名升序，选不超过 maxQuality 的最高档。
+  std::vector<Candidate> rows;
+  for (auto it = videoList->begin(); it != videoList->end(); ++it) {
+    if (!it->is_object()) continue;
+    const std::string mainUrl = jstr(*it, "main_url");
+    if (mainUrl.empty()) continue;
+    std::string codec = jstr(*it, "codec_type");
+    for (char& ch : codec) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (codec == "bytevc2" || codec == "bvc2") continue;
+
+    std::string label = jstr(*it, "quality_desc");
+    if (label.empty()) label = jstr(*it, "height");
+    if (label.empty()) label = jstr(*it, "vheight");
+    if (label.empty()) label = jstr(*it, "quality");
+    if (label.empty()) label = it.key();
+    rows.push_back(Candidate{qualityNumber(label), it.key(), &(*it)});
+  }
+  std::sort(rows.begin(), rows.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.quality != b.quality) return a.quality > b.quality;
+    return a.key < b.key;
+  });
+  const Candidate* selected = nullptr;
+  for (const Candidate& candidate : rows) {
+    if (candidate.quality > 0 && candidate.quality <= maxQuality) {
+      selected = &candidate;
+      break;
+    }
+  }
+  if (!selected && !rows.empty()) selected = &rows.back();
+  if (!selected) throw std::runtime_error("V5 没有可播放的清晰度（资源缺失或全为 bytevc2）");
+
+  std::string url2 = cleanUrl(jstr(*selected->item, "main_url"));
+  if (!seedText.empty()) url2 = media_crypto::decryptUrl(url2, fromBase64(seedText));
+  if (url2.rfind("https://", 0) != 0 && url2.rfind("http://", 0) != 0) {
+    throw std::runtime_error("播放地址无效");
+  }
+
+  StreamInfo out;
+  out.url = std::move(url2);
+  out.episodeId = episodeId;
+  const std::string spade = jstr(*selected->item, "spade_a");
+  out.rawKey = spade;
+  if (!spade.empty()) out.key = media_crypto::deriveKey(spade);
+  if (selected->quality > 0) {
+    out.quality = std::to_string(selected->quality) + "P";
+    if (selected->quality > maxQuality) out.quality += "（兼容资源）";
+  } else {
+    out.quality = "自动";
+  }
+  return out;
+}
+
+StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& episodeId,
+                               int maxQuality) {
+  if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
+  if (!isEpisodeId(episodeId)) throw std::runtime_error("分集 ID 不合法");
+
+  try {
+    return appStream(seriesId, episodeId, maxQuality);
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "[hongguo] V5 通道失败，回退网页通道：%s\n", ex.what());
+  }
+  return webStream(seriesId, episodeId, maxQuality);
+}
+
+// ---------------------------------------------------------------- 匿名设备
+
+const GuestProfile& ContentRepo::guest() {
+  std::lock_guard<std::mutex> guard(guestMutex_);
+  if (guest_) return *guest_;
+  // 注册一次，落盘长期复用。注册失败抛异常 —— 由调用方决定是否回退网页通道。
+  const char* overridePath = std::getenv("HG_GUEST_FILE");
+  const std::string path = overridePath ? overridePath : "hongguo_guest.json";
+  guest_ = ensureGuestProfile(http_, path);
+  return *guest_;
 }
 
 // ---------------------------------------------------------------- 漫剧榜单
