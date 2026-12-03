@@ -14,6 +14,9 @@ namespace hongguo {
 // AES-128-CBC 解密，NoPadding。data 长度必须是 16 的整数倍。
 Bytes aes128CbcDecrypt(const Bytes& key, const Bytes& iv, const Bytes& data);
 
+// AES-128-CBC 加密，PKCS#7 填充。设备注册的 TTEncrypt 信封用。
+Bytes aes128CbcEncrypt(const Bytes& key, const Bytes& iv, const Bytes& data);
+
 // AES-128-CTR 变换。CTR 是对合运算，加密与解密是同一个调用。
 //
 // 计数器语义：整个 128 位块按大端加一 —— 与 Node 的 aes-128-ctr 一致。
