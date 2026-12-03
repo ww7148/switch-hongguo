@@ -1105,11 +1105,12 @@ StreamInfo ContentRepo::appStream(const std::string& seriesId, const std::string
   const Bytes body = gzipStored(plain);
 
   const int64_t nowMillis = signerClockMillis();
-  const std::optional<PlaybackV5Request> signed =
+  // ⚠ 不能叫 signed —— 那是 C++ 关键字
+  const std::optional<PlaybackV5Request> signedReq =
       playbackV5Sign(pairs, nowMillis, body);
-  if (!signed) throw std::runtime_error("V5 签名生成失败");
+  if (!signedReq) throw std::runtime_error("V5 签名生成失败");
 
-  HeaderList headers = signed->headers;
+  HeaderList headers = signedReq->headers;
   const auto add = [&headers](std::string key, std::string value) {
     headers.emplace_back(std::move(key), std::move(value));
   };
@@ -1124,7 +1125,7 @@ StreamInfo ContentRepo::appStream(const std::string& seriesId, const std::string
   add("Cookie", profile.cookie());
 
   const std::string url = std::string(vendor_v5::kApiHost) +
-                          std::string(vendor_v5::kPathPlaybackV5) + "?" + signed->query;
+                          std::string(vendor_v5::kPathPlaybackV5) + "?" + signedReq->query;
   const HttpResponse response = http_.post(url, headers, body);
   if (response.status != 200) {
     throw std::runtime_error("V5 播放接口不可用（HTTP " + std::to_string(response.status) + "）");
