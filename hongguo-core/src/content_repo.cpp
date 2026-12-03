@@ -474,8 +474,10 @@ ContentRepo::ContentRepo(Http& http, Signer signer)
 // ------------------------------------------------------------------ 取文本
 
 std::string ContentRepo::text(const std::string& url, const Signer::Request* signedRequest) {
+  // 2026-11 起官网按 UA 区分可访问集数：App/移动 UA 只给 3 集，
+  // 桌面浏览器 UA 给 5 集。页面请求一律用桌面 UA。
   const HeaderList base = {
-      {"User-Agent", std::string(vendor::kVideoUserAgent)},
+      {"User-Agent", std::string(kWebUserAgent)},
       {"Accept-Language", "zh-CN,zh;q=0.9"}};
 
   HeaderList headers = base;
@@ -571,26 +573,25 @@ CatalogPage ContentRepo::search(const std::string& keyword, int page, ContentTyp
   if (keyword.empty() || keyword.size() > 80 || page < 1 || page > kMaxPage) {
     throw std::runtime_error("搜索参数不合法");
   }
-  // 官网搜索不区分内容类型，漫剧一律走 App 接口
-  if (type == ContentType::Comic) return appSearch(keyword, page, type);
-
-  try {
-    const CatalogPage result = appSearch(keyword, page, type);
-    if (!result.items.empty() || !result.hasMore) return result;
-  } catch (const SearchSessionExpired&) {
-    throw;
-  } catch (...) {
-    // 回落到官网搜索；下方若仍失败会抛错，不会伪装成"空结果"
+  // 2026-11 之后：App 搜索接口（签名）对好/坏签名一律返回空 200（验签前短路），
+  // 官网搜索页 SSR 里也不再输出 searchList。网站前端现在走免签名的
+  // JSON 接口 /api/search/result，短剧与漫剧混排，翻页用 page 参数。
+  (void)type;
+  const std::string url = std::string(vendor::kSiteBase) + "/api/search/result?query=" +
+                          encodeQueryValue(keyword) + "&page=" + std::to_string(page);
+  const HeaderList headers = {
+      {"Referer", std::string(vendor::kSiteBase) + "/search/" + encodeQueryValue(keyword)},
+      {"User-Agent", kWebUserAgent},
+      {"Accept-Language", "zh-CN,zh;q=0.9"},
+  };
+  const HttpResponse response = http_.get(url, headers);
+  if (response.status != 200) {
+    throw std::runtime_error("搜索请求失败（HTTP " + std::to_string(response.status) + "）");
   }
+  const std::string body(response.body.begin(), response.body.end());
+  const Json data = Json::parse(body);
 
-  const std::string url = std::string(vendor::kSiteBase) + "/search/" +
-                          encodeQueryValue(keyword) + "?page=" + std::to_string(page);
-  const Json loader = Json::parse(extractRouterJson(text(url, nullptr)))["loaderData"];
-  const Json* section = jobj(loader, "search_(keyword)/page");
-  if (!section) section = jobj(loader, "search_page");
-  if (!section) throw std::runtime_error("搜索数据暂不可用");
-
-  const Json* rows = jarr(*section, "searchList");
+  const Json* rows = jarr(data, "searchList");
   if (!rows) throw std::runtime_error("搜索数据结构已变化");
 
   std::vector<Series> items;
@@ -600,7 +601,7 @@ CatalogPage ContentRepo::search(const std::string& keyword, int page, ContentTyp
 
   CatalogPage out;
   out.items = std::move(items);
-  out.hasMore = !out.items.empty() && page < kMaxPage;
+  out.hasMore = jbool(data, "hasMore", false) && page < kMaxPage;
   return out;
 }
 
