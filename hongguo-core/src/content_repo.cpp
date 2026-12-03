@@ -156,6 +156,22 @@ bool isSeriesId(const std::string& id) {
   return true;
 }
 
+// 2026-11 网页版改版：分集 ID 从纯数字 item_id 改为 v1_ 开头的字符串 token
+// （例：v1_ah-ettTpIyvkFO0RXU9DDVBmetc）。play-info 接口实测兼容两种格式，
+// 因此校验放宽为「纯数字 或 v1_ token」。
+bool isEpisodeId(const std::string& id) {
+  if (isSeriesId(id)) return true;
+  if (id.size() < 4 || id.size() > 64) return false;
+  if (id.compare(0, 3, "v1_") != 0) return false;
+  for (size_t i = 3; i < id.size(); ++i) {
+    const char ch = id[i];
+    const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
 const Json& videoData(const Json& item) {
   const Json* nested = jobj(item, "video_data");
   return nested ? *nested : item;
@@ -736,7 +752,7 @@ Detail ContentRepo::detail(const std::string& seriesId) {
   if (episodes.empty()) throw std::runtime_error("分集数据异常");
   std::set<std::string> seen;
   for (const std::string& episode : episodes) {
-    if (!isSeriesId(episode) || !seen.insert(episode).second) {
+    if (!isEpisodeId(episode) || !seen.insert(episode).second) {
       throw std::runtime_error("分集数据异常");
     }
   }
@@ -753,7 +769,7 @@ Detail ContentRepo::detail(const std::string& seriesId) {
 StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& episodeId,
                                int maxQuality) {
   if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
-  if (!isSeriesId(episodeId)) throw std::runtime_error("分集 ID 不合法");
+  if (!isEpisodeId(episodeId)) throw std::runtime_error("分集 ID 不合法");
 
   // ⚠ 2026-10-15 起上游把第三方客户端的播放接口整体封死了。
   //   fqnovel 域名下的 video_model / multi_video_model 对所有请求（含合法签名）
