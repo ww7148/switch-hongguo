@@ -210,6 +210,33 @@ Bytes aes128CbcDecrypt(const Bytes& key, const Bytes& iv, const Bytes& data) {
   return out;
 }
 
+Bytes aes128CbcEncrypt(const Bytes& key, const Bytes& iv, const Bytes& data) {
+  requireKey(key);
+  if (iv.size() != 16) throw std::invalid_argument("AES-CBC 需要 16 字节 IV");
+
+  // PKCS#7：缺 n 个字节就补 n 个值为 n 的字节（data 非空时 n 在 1..16 之间）
+  const size_t padding = 16 - (data.size() % 16);
+  Bytes plain = data;
+  plain.insert(plain.end(), padding, static_cast<uint8_t>(padding));
+
+  RoundKeys keys;
+  expandKey(key.data(), keys);
+
+  Bytes out(plain.size());
+  uint8_t previous[16];
+  for (int i = 0; i < 16; ++i) previous[i] = iv[i];
+
+  for (size_t at = 0; at < plain.size(); at += 16) {
+    uint8_t block[16];
+    for (int i = 0; i < 16; ++i) {
+      block[i] = static_cast<uint8_t>(plain[at + static_cast<size_t>(i)] ^ previous[i]);
+    }
+    encryptBlock(keys, block, out.data() + at);
+    for (int i = 0; i < 16; ++i) previous[i] = out[at + static_cast<size_t>(i)];
+  }
+  return out;
+}
+
 Bytes aes128Ctr(const Bytes& key, const Bytes& iv, const Bytes& data) {
   requireKey(key);
   if (iv.size() != 16) throw std::invalid_argument("AES-CTR 需要 16 字节 IV");
