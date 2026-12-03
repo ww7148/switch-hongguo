@@ -18,7 +18,7 @@
 namespace hongguo {
 namespace {
 
-using pb = protobuf;
+namespace pb = protobuf;  // 命名空间别名（protobuf 是 namespace，不是类型）
 
 // ---- 位运算补充 ----
 
@@ -66,7 +66,14 @@ class Sha256 {
     uint8_t lenBytes[8];
     for (int i = 0; i < 8; ++i) lenBytes[i] = static_cast<uint8_t>(bitLen >> (56 - i * 8));
     update(lenBytes, 8);
-    return state_;
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+      out[i * 4 + 0] = static_cast<uint8_t>(h_[i] >> 24);
+      out[i * 4 + 1] = static_cast<uint8_t>(h_[i] >> 16);
+      out[i * 4 + 2] = static_cast<uint8_t>(h_[i] >> 8);
+      out[i * 4 + 3] = static_cast<uint8_t>(h_[i]);
+    }
+    return out;
   }
 
  private:
@@ -123,18 +130,22 @@ class Sha256 {
   }
 
   void reset() {
-    h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-          0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    h_[0] = 0x6a09e667u;
+    h_[1] = 0xbb67ae85u;
+    h_[2] = 0x3c6ef372u;
+    h_[3] = 0xa54ff53au;
+    h_[4] = 0x510e527fu;
+    h_[5] = 0x9b05688cu;
+    h_[6] = 0x1f83d9abu;
+    h_[7] = 0x5be0cd19u;
     total_ = 0;
     bufLen_ = 0;
   }
 
-  std::array<uint8_t, 64> buf_{};
+  uint8_t buf_[64];
   size_t bufLen_ = 0;
   uint64_t total_ = 0;
-  std::array<uint8_t, 32> state_{};
-  uint32_t h_[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  uint32_t h_[8];
 };
 
 std::array<uint8_t, 32> sha256Local(const Bytes& data) {
