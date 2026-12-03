@@ -6,9 +6,12 @@
 #pragma once
 
 #include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
+#include "hongguo/guest_device.hpp"
 #include "hongguo/http.hpp"
 #include "hongguo/model.hpp"
 #include "hongguo/signer.hpp"
@@ -68,9 +71,30 @@ class ContentRepo {
   CatalogPage comicRanking(int page);
   CatalogPage appSearch(const std::string& keyword, int page, ContentType type);
 
+  // ---- App 全量通道（匿名设备注册 + 官方签名链） ----
+
+  // 匿名设备档案：首次调用时注册并落盘，之后整个进程复用。线程安全。
+  // 注册失败会抛异常（频控/网络），调用方自行决定是否回退网页通道。
+  const GuestProfile& guest();
+
+  // video_detail/v1（老签名 + 73932 版本 + 匿名设备）拿全量分集，按 vid_index 排序。
+  std::vector<std::string> appEpisodeIds(const std::string& seriesId);
+
+  // multi_video_model/player/v1（V5 签名 + gzip body）拿单集播放模型。
+  StreamInfo appStream(const std::string& seriesId, const std::string& episodeId,
+                       int maxQuality);
+
+  // 网页通道（现行实现）：detail 的元数据与 stream 的 play-info 回退。
+  Detail webDetail(const std::string& seriesId);
+  StreamInfo webStream(const std::string& seriesId, const std::string& episodeId,
+                       int maxQuality);
+
   Http& http_;
   Signer signer_;
   std::map<std::string, SearchCursor> searchCursors_;
+
+  std::mutex guestMutex_;
+  std::optional<GuestProfile> guest_;
 };
 
 }  // namespace hongguo
