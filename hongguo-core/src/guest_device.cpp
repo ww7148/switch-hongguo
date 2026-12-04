@@ -193,6 +193,18 @@ std::string extractCookieValue(const HttpResponse& response, const std::string& 
   return {};
 }
 
+// 注册响应里的 device_id / install_id 可能是字符串也可能是数字（超出 int53 的
+// 整数用数字字面量下发）。ohg 的 Go 版为此用了 flexString —— C++ 移植时丢了
+// 这层兼容，value(key, "") 遇到数字字段直接抛 type_error.302。
+std::string flexString(const Json& root, const char* key) {
+  const auto it = root.find(key);
+  if (it == root.end() || it->is_null()) return {};
+  if (it->is_string()) return it->get<std::string>();
+  if (it->is_number_unsigned()) return std::to_string(it->get<uint64_t>());
+  if (it->is_number()) return std::to_string(it->get<int64_t>());
+  return {};
+}
+
 }  // namespace
 
 std::string GuestProfile::cookie() const {
@@ -297,8 +309,10 @@ GuestProfile registerGuestDevice(Http& http) {
   } catch (...) {
     throw std::runtime_error("注册响应不是 JSON");
   }
-  profile.deviceId = root.value("device_id_str", root.value("device_id", ""));
-  profile.installId = root.value("install_id_str", root.value("install_id", ""));
+  profile.deviceId = flexString(root, "device_id_str");
+  if (profile.deviceId.empty()) profile.deviceId = flexString(root, "device_id");
+  profile.installId = flexString(root, "install_id_str");
+  if (profile.installId.empty()) profile.installId = flexString(root, "install_id");
   profile.ttReq = extractCookieValue(response, "ttreq");
   profile.storeRegion = extractCookieValue(response, "store-region");
   profile.storeRegionSrc = extractCookieValue(response, "store-region-src");
