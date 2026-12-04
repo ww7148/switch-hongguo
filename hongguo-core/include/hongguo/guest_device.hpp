@@ -42,6 +42,11 @@ bool saveGuestProfile(const std::string& path, const GuestProfile& profile);
 // 走注册端点拿一份新档案。网络/响应异常时抛 std::runtime_error。
 GuestProfile registerGuestDevice(Http& http);
 
+// 内置默认档案：一台已验证可用的注册设备（ohg 协议注册，长期复用）。
+// 2026-12-04 起服务端对**新注册**的匿名设备一律 110001，注册通道不可靠，
+// 内置这份实测凭证作为首选；它被封禁后由注册通道接管（或换包更新）。
+GuestProfile defaultGuestProfile();
+
 // 加载已有档案；没有或不完整就注册一份并落盘。
 // path 为空时只在内存里注册（不落盘）。
 GuestProfile ensureGuestProfile(Http& http, const std::string& path);
