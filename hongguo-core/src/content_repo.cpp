@@ -900,11 +900,43 @@ std::vector<std::string> ContentRepo::appEpisodeIds(const std::string& seriesId)
   const std::string base =
       std::string(vendor_v5::kApiHost) + std::string(vendor_v5::kPathSeries);
 
-  // 通道 A：静态设备表原样。signer 对带 body 的请求自动用 71332 的
-  // kVideoUserAgent，与设备表版本号天然一致，不需要任何覆盖。
+  // 构造 73932 版本 + 指定设备的请求（通道 1 / 通道 3 共用）。
+  const auto buildRequest = [&](const GuestProfile& profile) {
+    OrderedValues values;
+    for (const auto& item : deviceValues()) values.set(item.first, item.second);
+    values.set("iid", profile.installId);
+    values.set("device_id", profile.deviceId);
+    values.set("cdid", profile.cdid);
+    for (const char* key : {"version_code", "manifest_version_code",
+                            "update_version_code", "pv_player"}) {
+      values.set(key, std::string(vendor_v5::kVersionCode));
+    }
+    values.set("version_name", std::string(vendor_v5::kVersionName));
+    Signer::Request request = signer_.sign(base, values.items(), body);
+    for (auto& head : request.headers) {
+      if (head.first == "User-Agent") head.second = std::string(vendor_v5::kAppUserAgent);
+    }
+    return request;
+  };
+
+  // 通道 1：内置默认设备 + 73932（与 probe-detail2 ohg 模式一致，2026-12-04
+  // 实测全量）。静态设备表当天被封，这条是唯一实测可用的凭证。
+  try {
+    const Signer::Request request = buildRequest(guest());
+    const HttpResponse response = http_.post(request.url, request.headers, *request.body);
+    std::vector<std::string> episodes = parseEpisodes(response);
+    debugLog("detail: 内置设备通道成功，" + std::to_string(episodes.size()) + " 集");
+    return episodes;
+  } catch (const std::exception& ex) {
+    debugLog(std::string("detail: 内置设备通道失败：") + ex.what());
+  }
+
+  // 通道 2：静态设备表原样（71332）。曾经全量，2026-12-04 起被服务端封禁
+  // （110001），留作冗余 —— 服务端策略随时会轮换。
   try {
     OrderedValues values;
     for (const auto& item : deviceValues()) values.set(item.first, item.second);
+    // signer 对带 body 的请求自动用 71332 的 kVideoUserAgent，与设备表版本一致。
     const Signer::Request request = signer_.sign(base, values.items(), body);
     const HttpResponse response = http_.post(request.url, request.headers, *request.body);
     std::vector<std::string> episodes = parseEpisodes(response);
@@ -914,27 +946,19 @@ std::vector<std::string> ContentRepo::appEpisodeIds(const std::string& seriesId)
     debugLog(std::string("detail: 静态设备通道失败：") + ex.what());
   }
 
-  // 通道 B：guest 注册设备 + 73932。
-  const GuestProfile& profile = guest();
-  OrderedValues values;
-  for (const auto& item : deviceValues()) values.set(item.first, item.second);
-  values.set("iid", profile.installId);
-  values.set("device_id", profile.deviceId);
-  values.set("cdid", profile.cdid);
-  for (const char* key : {"version_code", "manifest_version_code",
-                          "update_version_code", "pv_player"}) {
-    values.set(key, std::string(vendor_v5::kVersionCode));
+  // 通道 3：现场注册一台新设备再试。服务端当前对新注册设备一律 110001，
+  // 但策略随时会放松 —— 留作兜底，失败也不阻塞前两条通道的结论。
+  try {
+    const Signer::Request request = buildRequest(guest(true));
+    const HttpResponse response = http_.post(request.url, request.headers, *request.body);
+    std::vector<std::string> episodes = parseEpisodes(response);
+    debugLog("detail: 现场注册通道成功，" + std::to_string(episodes.size()) + " 集");
+    return episodes;
+  } catch (const std::exception& ex) {
+    debugLog(std::string("detail: 现场注册通道失败：") + ex.what());
   }
-  values.set("version_name", std::string(vendor_v5::kVersionName));
 
-  Signer::Request request = signer_.sign(base, values.items(), body);
-  for (auto& head : request.headers) {
-    if (head.first == "User-Agent") head.second = std::string(vendor_v5::kAppUserAgent);
-  }
-  const HttpResponse response = http_.post(request.url, request.headers, *request.body);
-  std::vector<std::string> episodes = parseEpisodes(response);
-  debugLog("detail: guest 设备通道成功，" + std::to_string(episodes.size()) + " 集");
-  return episodes;
+  throw std::runtime_error("全部分集通道不可用（内置/静态/现场注册均失败）");
 }
 
 Detail ContentRepo::detail(const std::string& seriesId) {
@@ -1345,18 +1369,33 @@ const GuestProfile& ContentRepo::guest(bool forceNew) {
   const char* overridePath = std::getenv("HG_GUEST_FILE");
   const std::string path =
       overridePath ? overridePath : std::string(storageDir()) + "hongguo_guest.json";
+  const GuestProfile bundled = defaultGuestProfile();
 
-  if (forceNew) {
-    guest_.reset();
-  } else if (guest_) {
-    return *guest_;
-  } else if (auto existing = loadGuestProfile(path)) {
-    // 落盘档案长期复用；只有显式 forceNew 才绕过（频控自救）。
-    guest_ = std::move(*existing);
+  if (!forceNew) {
+    if (guest_) return *guest_;
+    // 内置档案优先：这是打包时实测可用的凭证。落盘档案不作为冷启动首选 ——
+    // 2026-12-04 起服务端对**新注册**的匿名设备一律 110001，早前注册留下
+    // 的档案可能是已封设备。
+    guest_ = bundled;
     return *guest_;
   }
 
-  // 注册端点对匿名设备有间歇性频控（0 字节），最多试 3 次，间隔抖动。
+  // forceNew：换一台设备再试。轮换顺序：其他候选 → 内置 → 现场注册。
+  if (!guest_) guest_ = bundled;
+  if (guest_->deviceId != bundled.deviceId) {
+    // 当前用的是落盘档案或注册所得 → 先换回内置
+    debugLog("guest: 轮换到内置设备");
+    guest_ = bundled;
+    return *guest_;
+  }
+  if (auto existing = loadGuestProfile(path)) {
+    if (existing->valid() && existing->deviceId != bundled.deviceId) {
+      debugLog("guest: 轮换到落盘档案设备 " + existing->deviceId);
+      guest_ = std::move(*existing);
+      return *guest_;
+    }
+  }
+  // 都不可用 → 现场注册（重试 3 次，间隔抖动）
   std::string lastError;
   std::mt19937_64 jitter(static_cast<uint64_t>(std::time(nullptr)) *
                          0x9e3779b97f4a7c15ULL);
