@@ -35,10 +35,20 @@ constexpr const char* kWebUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36";
 
-// 真机上没有 stderr 可看，关键决策落一份文本日志到 SD 卡（与 guest 档案同目录，
-// 即 nro 所在目录）。排查"为什么还是 5 集 / 播放失败"时直接拉这个文件。
+// 真机上没有 stderr 可看，关键决策落一份文本日志到 SD 卡（与 guest 档案同目录）。
+// hbmenu 启动 nro 时的 cwd 不保证是 nro 所在目录，Switch 上直接用绝对路径。
+// 排查"为什么还是 5 集 / 播放失败"时直接拉这个文件。
+const char* storageDir() {
+#ifdef __SWITCH__
+  return "sdmc:/switch/";
+#else
+  return "";
+#endif
+}
+
 void debugLog(const std::string& message) {
-  std::FILE* file = std::fopen("hongguo_debug.log", "a");
+  const std::string path = std::string(storageDir()) + "hongguo_debug.log";
+  std::FILE* file = std::fopen(path.c_str(), "a");
   if (!file) return;
   const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
                           std::chrono::system_clock::now().time_since_epoch())
@@ -1284,20 +1294,23 @@ StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& e
   if (isWebId) return webStream(seriesId, episodeId, maxQuality);
 
   // App 数字分集 ID → V5 通道。
+  std::string v5Error;
   try {
     return appStream(seriesId, episodeId, maxQuality);
   } catch (const std::exception& ex) {
-    debugLog(std::string("stream: V5 通道失败：") + ex.what());
+    v5Error = ex.what();
+    debugLog(std::string("stream: V5 通道失败：") + v5Error);
     // 空响应 = 设备被频控。强制注册一台新设备再试一次
     // （openhongguo 的 ErrAnonymousLimited 模式）。其余错误不值得烧注册额度。
-    if (std::strstr(ex.what(), "空响应") != nullptr) {
+    if (std::strstr(v5Error.c_str(), "空响应") != nullptr) {
       try {
         guest(true);  // 丢掉旧档案，下次 guest() 重新注册
         StreamInfo retry = appStream(seriesId, episodeId, maxQuality);
         debugLog("stream: 换新设备后 V5 重试成功");
         return retry;
       } catch (const std::exception& ex2) {
-        debugLog(std::string("stream: 换新设备重试仍失败：") + ex2.what());
+        v5Error = ex2.what();
+        debugLog(std::string("stream: 换新设备重试仍失败：") + v5Error);
       }
     }
   }
@@ -1320,7 +1333,9 @@ StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& e
   } else {
     debugLog("stream: 无缓存映射（详情页未走过 detail），无法回退");
   }
-  throw std::runtime_error("播放失败：V5 通道不可用，且该集没有网页回退通道");
+  // 真机没有日志可看，把 V5 的真实失败原因带进弹窗，用户截图就能定位。
+  throw std::runtime_error("播放失败（V5 通道：" + v5Error +
+                           "）；该集超出了网页回退通道的范围");
 }
 
 // ---------------------------------------------------------------- 匿名设备
@@ -1328,7 +1343,8 @@ StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& e
 const GuestProfile& ContentRepo::guest(bool forceNew) {
   std::lock_guard<std::mutex> guard(guestMutex_);
   const char* overridePath = std::getenv("HG_GUEST_FILE");
-  const std::string path = overridePath ? overridePath : "hongguo_guest.json";
+  const std::string path =
+      overridePath ? overridePath : std::string(storageDir()) + "hongguo_guest.json";
 
   if (forceNew) {
     guest_.reset();
