@@ -71,13 +71,16 @@ class ContentRepo {
   CatalogPage comicRanking(int page);
   CatalogPage appSearch(const std::string& keyword, int page, ContentType type);
 
-  // ---- App 全量通道（匿名设备注册 + 官方签名链） ----
+  // ---- App 全量通道（官方签名链；设备档案按通道选择） ----
 
   // 匿名设备档案：首次调用时注册并落盘，之后整个进程复用。线程安全。
   // 注册失败会抛异常（频控/网络），调用方自行决定是否回退网页通道。
-  const GuestProfile& guest();
+  // forceNew = true 时忽略缓存与落盘档案，强制注册一台新设备
+  // （V5 通道 0 字节频控时的自救手段，对应 openhongguo 的 ErrAnonymousLimited 模式）。
+  const GuestProfile& guest(bool forceNew = false);
 
-  // video_detail/v1（老签名 + 73932 版本 + 匿名设备）拿全量分集，按 vid_index 排序。
+  // 全量分集。优先静态设备表原样配置（71332，与搜索同款，实测全量且不依赖
+  // 注册端点）；失败再试 guest 注册设备 + 73932。按 vid_index 排序。
   std::vector<std::string> appEpisodeIds(const std::string& seriesId);
 
   // multi_video_model/player/v1（V5 签名 + gzip body）拿单集播放模型。
@@ -95,6 +98,15 @@ class ContentRepo {
 
   std::mutex guestMutex_;
   std::optional<GuestProfile> guest_;
+
+  // 播放回退映射。App 分集 ID（数字）与网页 vid（v1_xxx）是两个 ID 空间，
+  // play-info 只认后者；V5 通道失败时按 detail() 时两份列表的位置对齐回退。
+  // 只在内存里存最近几部剧，防止长会话膨胀。
+  struct EpisodeMap {
+    std::vector<std::string> appIds;
+    std::vector<std::string> webIds;
+  };
+  std::map<std::string, EpisodeMap> episodeMaps_;
 };
 
 }  // namespace hongguo
