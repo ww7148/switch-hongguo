@@ -329,4 +329,16 @@ GuestProfile ensureGuestProfile(Http& http, const std::string& path) {
   return profile;
 }
 
+GuestProfile defaultGuestProfile() {
+  GuestProfile profile;
+  profile.cdid = "cb96b23d-2306-4980-8e6b-0a0b67d7c748";
+  profile.openudid = "0f1e2d3c4b5a6978";
+  profile.deviceId = "1298940121329920";
+  profile.installId = "1298940121579776";
+  profile.ttReq = "1$dcd40e8bb9bf2274c97547e8fe8ce82ffc43a042";
+  profile.storeRegion = "cn-zj";
+  profile.storeRegionSrc = "did";
+  return profile;
+}
+
 }  // namespace hongguo
