@@ -11,9 +11,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <random>
 #include <regex>
 #include <set>
+#include <thread>
 
 #include "hongguo/media_crypto.hpp"
 #include "hongguo/signer_v5.hpp"
@@ -31,6 +34,18 @@ constexpr int kMaxPage = 100;
 constexpr const char* kWebUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36";
+
+// 真机上没有 stderr 可看，关键决策落一份文本日志到 SD 卡（与 guest 档案同目录，
+// 即 nro 所在目录）。排查"为什么还是 5 集 / 播放失败"时直接拉这个文件。
+void debugLog(const std::string& message) {
+  std::FILE* file = std::fopen("hongguo_debug.log", "a");
+  if (!file) return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  std::fprintf(file, "[%lld] %s\n", static_cast<long long>(now), message.c_str());
+  std::fclose(file);
+}
 
 // 解析 play-info 给出的闭区间文本，如 "0-1276" 或 "1657-5934"。
 // 格式不对时保持原值不动 —— 宁可后续报"区间异常"，也不要把 0 当成合法偏移。
@@ -823,11 +838,74 @@ Detail ContentRepo::webDetail(const std::string& seriesId) {
   return out;
 }
 
-// video_detail/v1（老签名 + 73932 版本 + 匿名设备）：全量分集。
-// 请求形态与 probe-detail.mjs（已真机验证）逐字段一致。
+// video_detail/v1：全量分集。两条设备通道按优先级尝试：
+//   A. 静态设备表原样（71332 原生版本，与搜索同款）—— 2026-12-04 PC 实测
+//      返回 76 集全量，且不碰注册端点（该端点对匿名设备有间歇性频控）；
+//   B. guest 注册设备 + 73932 —— 通道 A 被封时的备份。
+// 两条通道的请求形态分别与 probe-detail2.mjs 的 static71332 / ohg 模式一致。
 std::vector<std::string> ContentRepo::appEpisodeIds(const std::string& seriesId) {
-  const GuestProfile& profile = guest();
+  // 解析部分两通道共用：code 检查 + video_list 按 vid_index 排序去重。
+  const auto parseEpisodes = [](const HttpResponse& response) {
+    if (response.status != 200) {
+      throw std::runtime_error("video_detail 不可用（HTTP " + std::to_string(response.status) + "）");
+    }
+    if (response.body.empty()) {
+      throw std::runtime_error("video_detail 空响应（疑似设备频控）");
+    }
+    const Json root = Json::parse(std::string(response.body.begin(), response.body.end()));
+    if (jint(root, "code", -1) != 0) {
+      throw std::runtime_error("video_detail 返回错误 code=" + std::to_string(jint(root, "code", -1)));
+    }
+    const Json* data = jobj(root, "data");
+    const Json* videoData = data ? jobj(*data, "video_data") : nullptr;
+    const Json* videoList = videoData ? jarr(*videoData, "video_list") : nullptr;
+    if (!videoList || videoList->empty()) throw std::runtime_error("video_detail 没有分集");
 
+    std::vector<std::pair<int, std::string>> rows;
+    for (const Json& entry : *videoList) {
+      const std::string vid = jstr(entry, "vid");
+      if (!isEpisodeId(vid)) continue;
+      const int index = jint(entry, "vid_index", 0);
+      rows.emplace_back(index, vid);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    std::vector<std::string> out;
+    out.reserve(rows.size());
+    std::set<std::string> seen;
+    for (auto& row : rows) {
+      if (seen.insert(row.second).second) out.push_back(std::move(row.second));
+    }
+    if (out.empty()) throw std::runtime_error("video_detail 分集数据异常");
+    return out;
+  };
+
+  const std::string payload =
+      "{\"series_id\":\"" + seriesId + "\",\"biz_param\":{"
+      "\"caller_scene\":\"single_col\",\"detail_page_version\":0,"
+      "\"from_video_id\":\"\",\"need_all_video_definition\":false,"
+      "\"need_mp4_align\":false,\"source\":4,\"video_id_type\":1}}";
+  const Bytes body(payload.begin(), payload.end());
+  const std::string base =
+      std::string(vendor_v5::kApiHost) + std::string(vendor_v5::kPathSeries);
+
+  // 通道 A：静态设备表原样。signer 对带 body 的请求自动用 71332 的
+  // kVideoUserAgent，与设备表版本号天然一致，不需要任何覆盖。
+  try {
+    OrderedValues values;
+    for (const auto& item : deviceValues()) values.set(item.first, item.second);
+    const Signer::Request request = signer_.sign(base, values.items(), body);
+    const HttpResponse response = http_.post(request.url, request.headers, *request.body);
+    std::vector<std::string> episodes = parseEpisodes(response);
+    debugLog("detail: 静态设备通道成功，" + std::to_string(episodes.size()) + " 集");
+    return episodes;
+  } catch (const std::exception& ex) {
+    debugLog(std::string("detail: 静态设备通道失败：") + ex.what());
+  }
+
+  // 通道 B：guest 注册设备 + 73932。
+  const GuestProfile& profile = guest();
   OrderedValues values;
   for (const auto& item : deviceValues()) values.set(item.first, item.second);
   values.set("iid", profile.installId);
@@ -839,53 +917,14 @@ std::vector<std::string> ContentRepo::appEpisodeIds(const std::string& seriesId)
   }
   values.set("version_name", std::string(vendor_v5::kVersionName));
 
-  const std::string payload =
-      "{\"series_id\":\"" + seriesId + "\",\"biz_param\":{"
-      "\"caller_scene\":\"single_col\",\"detail_page_version\":0,"
-      "\"from_video_id\":\"\",\"need_all_video_definition\":false,"
-      "\"need_mp4_align\":false,\"source\":4,\"video_id_type\":1}}";
-  const Bytes body(payload.begin(), payload.end());
-
-  Signer::Request request =
-      signer_.sign(std::string(vendor_v5::kApiHost) + std::string(vendor_v5::kPathSeries),
-                   values.items(), body);
-  // UA 与请求里的版本号对齐（probe-detail 用 73932 的 App UA）
+  Signer::Request request = signer_.sign(base, values.items(), body);
   for (auto& head : request.headers) {
     if (head.first == "User-Agent") head.second = std::string(vendor_v5::kAppUserAgent);
   }
-
   const HttpResponse response = http_.post(request.url, request.headers, *request.body);
-  if (response.status != 200) {
-    throw std::runtime_error("video_detail 不可用（HTTP " + std::to_string(response.status) + "）");
-  }
-  const Json root = Json::parse(std::string(response.body.begin(), response.body.end()));
-  if (jint(root, "code", -1) != 0) {
-    throw std::runtime_error("video_detail 返回错误 code=" + std::to_string(jint(root, "code", -1)));
-  }
-  const Json* data = jobj(root, "data");
-  const Json* videoData = data ? jobj(*data, "video_data") : nullptr;
-  const Json* videoList = videoData ? jarr(*videoData, "video_list") : nullptr;
-  if (!videoList || videoList->empty()) throw std::runtime_error("video_detail 没有分集");
-
-  // 服务端不保证 video_list 有序，按 vid_index 排
-  std::vector<std::pair<int, std::string>> rows;
-  for (const Json& entry : *videoList) {
-    const std::string vid = jstr(entry, "vid");
-    if (!isEpisodeId(vid)) continue;
-    const int index = jint(entry, "vid_index", 0);
-    rows.emplace_back(index, vid);
-  }
-  std::sort(rows.begin(), rows.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  std::vector<std::string> out;
-  out.reserve(rows.size());
-  std::set<std::string> seen;
-  for (auto& row : rows) {
-    if (seen.insert(row.second).second) out.push_back(std::move(row.second));
-  }
-  if (out.empty()) throw std::runtime_error("video_detail 分集数据异常");
-  return out;
+  std::vector<std::string> episodes = parseEpisodes(response);
+  debugLog("detail: guest 设备通道成功，" + std::to_string(episodes.size()) + " 集");
+  return episodes;
 }
 
 Detail ContentRepo::detail(const std::string& seriesId) {
@@ -894,19 +933,27 @@ Detail ContentRepo::detail(const std::string& seriesId) {
   // 网页通道给元数据（标题/封面/简介），App 通道给全量分集。
   // 两条通道独立失败互不拖累：
   //   * 网页失败 → 卡片信息空着，分集仍可全量；
-  //   * App 失败（匿名设备频控等）→ 回到网页分集（3~5 集，总比打不开强）。
+  //   * App 失败 → 回到网页分集（3~5 集，总比打不开强）。
   Detail out;
   out.series.id = seriesId;
+  std::vector<std::string> webEpisodes;
   try {
     out = webDetail(seriesId);
+    webEpisodes = out.episodes;
   } catch (...) {
   }
   try {
     std::vector<std::string> episodes = appEpisodeIds(seriesId);
-    if (episodes.size() >= out.episodes.size()) out.episodes = std::move(episodes);
+    if (episodes.size() >= webEpisodes.size()) out.episodes = std::move(episodes);
   } catch (...) {
   }
   if (out.episodes.empty()) throw std::runtime_error("分集暂不可用");
+
+  // 缓存两份列表给 stream() 的播放回退映射（App 分集 ID 与网页 vid 不同空间）。
+  if (episodeMaps_.size() > 16) episodeMaps_.clear();
+  EpisodeMap& map = episodeMaps_[seriesId];
+  map.webIds = std::move(webEpisodes);
+  map.appIds = out.episodes;
   return out;
 }
 
@@ -1232,24 +1279,88 @@ StreamInfo ContentRepo::stream(const std::string& seriesId, const std::string& e
   if (!isSeriesId(seriesId)) throw std::runtime_error("剧集 ID 不合法");
   if (!isEpisodeId(episodeId)) throw std::runtime_error("分集 ID 不合法");
 
+  // 网页 vid（v1_ 前缀）只能走 play-info：两套 ID 空间不通用。
+  const bool isWebId = episodeId.compare(0, 3, "v1_") == 0;
+  if (isWebId) return webStream(seriesId, episodeId, maxQuality);
+
+  // App 数字分集 ID → V5 通道。
   try {
     return appStream(seriesId, episodeId, maxQuality);
   } catch (const std::exception& ex) {
-    std::fprintf(stderr, "[hongguo] V5 通道失败，回退网页通道：%s\n", ex.what());
+    debugLog(std::string("stream: V5 通道失败：") + ex.what());
+    // 空响应 = 设备被频控。强制注册一台新设备再试一次
+    // （openhongguo 的 ErrAnonymousLimited 模式）。其余错误不值得烧注册额度。
+    if (std::strstr(ex.what(), "空响应") != nullptr) {
+      try {
+        guest(true);  // 丢掉旧档案，下次 guest() 重新注册
+        StreamInfo retry = appStream(seriesId, episodeId, maxQuality);
+        debugLog("stream: 换新设备后 V5 重试成功");
+        return retry;
+      } catch (const std::exception& ex2) {
+        debugLog(std::string("stream: 换新设备重试仍失败：") + ex2.what());
+      }
+    }
   }
-  return webStream(seriesId, episodeId, maxQuality);
+
+  // V5 不可用：按 detail() 时缓存的位置映射回网页 vid。
+  // play-info 校验 vid 必须属于该剧，App 数字 ID 直接给会 400，所以只能对位换。
+  const auto it = episodeMaps_.find(seriesId);
+  if (it != episodeMaps_.end()) {
+    const EpisodeMap& map = it->second;
+    for (size_t index = 0; index < map.appIds.size(); ++index) {
+      if (map.appIds[index] != episodeId) continue;
+      if (index < map.webIds.size() && map.webIds[index] != episodeId) {
+        debugLog("stream: 位置映射回退网页通道（第 " + std::to_string(index + 1) + " 集）");
+        return webStream(seriesId, map.webIds[index], maxQuality);
+      }
+      break;
+    }
+    // 映射表里没有这一集：多半是 detail() 之后服务端更新了分集。
+    debugLog("stream: 映射表中找不到该分集，无法回退");
+  } else {
+    debugLog("stream: 无缓存映射（详情页未走过 detail），无法回退");
+  }
+  throw std::runtime_error("播放失败：V5 通道不可用，且该集没有网页回退通道");
 }
 
 // ---------------------------------------------------------------- 匿名设备
 
-const GuestProfile& ContentRepo::guest() {
+const GuestProfile& ContentRepo::guest(bool forceNew) {
   std::lock_guard<std::mutex> guard(guestMutex_);
-  if (guest_) return *guest_;
-  // 注册一次，落盘长期复用。注册失败抛异常 —— 由调用方决定是否回退网页通道。
   const char* overridePath = std::getenv("HG_GUEST_FILE");
   const std::string path = overridePath ? overridePath : "hongguo_guest.json";
-  guest_ = ensureGuestProfile(http_, path);
-  return *guest_;
+
+  if (forceNew) {
+    guest_.reset();
+  } else if (guest_) {
+    return *guest_;
+  } else if (auto existing = loadGuestProfile(path)) {
+    // 落盘档案长期复用；只有显式 forceNew 才绕过（频控自救）。
+    guest_ = std::move(*existing);
+    return *guest_;
+  }
+
+  // 注册端点对匿名设备有间歇性频控（0 字节），最多试 3 次，间隔抖动。
+  std::string lastError;
+  std::mt19937_64 jitter(static_cast<uint64_t>(std::time(nullptr)) *
+                         0x9e3779b97f4a7c15ULL);
+  for (int attempt = 1; attempt <= 3; ++attempt) {
+    try {
+      guest_ = registerGuestDevice(http_);
+      saveGuestProfile(path, *guest_);
+      debugLog("guest: 注册成功（第 " + std::to_string(attempt) + " 次尝试），device_id=" +
+               guest_->deviceId);
+      return *guest_;
+    } catch (const std::exception& ex) {
+      lastError = ex.what();
+      debugLog("guest: 注册失败（第 " + std::to_string(attempt) + " 次）：" + lastError);
+      if (attempt < 3) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(800 + static_cast<int>(jitter() % 1200)));
+      }
+    }
+  }
+  throw std::runtime_error("匿名设备注册失败（已重试 3 次）：" + lastError);
 }
 
 // ---------------------------------------------------------------- 漫剧榜单
